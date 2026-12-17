@@ -1822,8 +1822,25 @@ int send_data_frame(void *buff, uint32_t frame_size, struct ieee80211_hw *hw)
 
 	dev = dev_get_by_name(&init_net, rdkfmac_data->bridge_name);
 	if (dev == NULL ) {
-	printk("no such device eth0\n");
+	printk("%s:%d no such bridge device '%s', data frame dropped\n", __func__, __LINE__,
+		rdkfmac_data->bridge_name);
 	return 1;
+	}
+
+	if (frame_size >= 24) {
+		struct ieee80211_hdr *dbg_hdr = (struct ieee80211_hdr *)buff;
+		unsigned int dbg_hdrlen = ieee80211_hdrlen(dbg_hdr->frame_control);
+		u8 *dbg_llc = (u8 *)buff + dbg_hdrlen;
+
+		if (ieee80211_is_data(dbg_hdr->frame_control) && frame_size >= dbg_hdrlen + 8 &&
+			dbg_llc[6] == 0x88 && dbg_llc[7] == 0x8e) {
+			u16 dbg_key_info = (frame_size >= dbg_hdrlen + 8 + 7) ?
+				((dbg_llc[8 + 5] << 8) | dbg_llc[8 + 6]) : 0;
+
+			printk("%s:%d EAPOL tx sa:%pM da:%pM len:%u key_info:0x%04x bridge:%s\n",
+				__func__, __LINE__, dbg_hdr->addr2, dbg_hdr->addr1, frame_size,
+				dbg_key_info, rdkfmac_data->bridge_name);
+		}
 	}
 
 	skb = alloc_skb(ETH_HLEN + frame_size + sizeof(u8aRadiotapHeader), GFP_ATOMIC);
@@ -1900,6 +1917,14 @@ static bool ieee80211_tx(struct ieee80211_sub_if_data *sdata,
 	if (ieee80211_is_data_qos(hdr->frame_control) &&
 		!ieee80211_is_qos_nullfunc(hdr->frame_control)) {
 		send_data_frame(skb->data, skb->len, &local->hw);
+	} else if (ieee80211_is_data(hdr->frame_control) &&
+		   tx.skb->len >= ieee80211_hdrlen(hdr->frame_control) + 8) {
+		u8 *llc = tx.skb->data + ieee80211_hdrlen(hdr->frame_control);
+
+		if (llc[6] == 0x88 && llc[7] == 0x8e)
+			printk("%s:%d EAPOL NOT forwarded: non-QoS data fc:0x%04x da:%pM (WMM not "
+				"negotiated?)\n", __func__, __LINE__, le16_to_cpu(hdr->frame_control),
+				hdr->addr1);
 	}
 
 	if (ieee80211_queue_skb(local, sdata, tx.sta, tx.skb))

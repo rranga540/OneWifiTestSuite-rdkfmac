@@ -851,11 +851,33 @@ static netdev_tx_t hwsim_mon_xmit(struct sk_buff *skb,
 		struct ethhdr *eth_hdr;
 	struct mac80211_rdkfmac_data *nic;
 	u32 freq = 2462;
+	bool dbg_log = false;
+	u16 dbg_fc = 0;
+	u8 dbg_da[ETH_ALEN] = {0};
+	int dbg_delivered = 0, dbg_skipped = 0;
 
 		eth_hdr = (struct ethhdr *)skb_mac_header(skb);
 
 	if (ntohs(eth_hdr->h_proto) == 9001)
 		push_frame_to_char_dev((skb->data + ETH_HLEN + sizeof(u8aRadiotapHeader)), (skb->len - (ETH_HLEN + sizeof(u8aRadiotapHeader))));
+
+	if (ntohs(eth_hdr->h_proto) == ETH_P_PAE) {
+		dbg_log = true;
+		memcpy(dbg_da, eth_hdr->h_dest, ETH_ALEN);
+	} else if (skb->len >= ETH_HLEN + sizeof(u8aRadiotapHeader) + 10) {
+		struct ieee80211_hdr *dbg_hdr = (struct ieee80211_hdr *)(skb->data + ETH_HLEN +
+			sizeof(u8aRadiotapHeader));
+
+		dbg_fc = le16_to_cpu(dbg_hdr->frame_control);
+		if (ieee80211_is_auth(dbg_hdr->frame_control) ||
+			ieee80211_is_assoc_resp(dbg_hdr->frame_control) ||
+			ieee80211_is_reassoc_resp(dbg_hdr->frame_control) ||
+			ieee80211_is_deauth(dbg_hdr->frame_control) ||
+			ieee80211_is_disassoc(dbg_hdr->frame_control)) {
+			dbg_log = true;
+			memcpy(dbg_da, dbg_hdr->addr1, ETH_ALEN);
+		}
+	}
 
 	skb_pull(skb, ETH_HLEN);
 
@@ -870,8 +892,14 @@ static netdev_tx_t hwsim_mon_xmit(struct sk_buff *skb,
 	list_for_each_entry(nic, &hwsim_radios, list) {
 		struct sk_buff *nskb;
 		struct ieee80211_rx_status rx_status = {0};
-		if(nic->idle || !nic->started || !nic->channel)
-        continue;
+		if(nic->idle || !nic->started || !nic->channel) {
+			if (dbg_log && ether_addr_equal(nic->addresses[0].addr, dbg_da))
+				printk("%s:%d target radio %pM not ready (idle:%d started:%d channel:%p), "
+					"frame fc:0x%04x dropped for it\n", __func__, __LINE__, dbg_da,
+					nic->idle, nic->started, nic->channel, dbg_fc);
+			dbg_skipped++;
+			continue;
+		}
 
 		nskb = skb_copy(skb, GFP_ATOMIC);
 		if(nskb == NULL)
@@ -881,8 +909,14 @@ static netdev_tx_t hwsim_mon_xmit(struct sk_buff *skb,
 		memcpy(IEEE80211_SKB_RXCB(nskb), &rx_status, sizeof(rx_status));
 
 		ieee80211_rx_irqsafe(nic->hw, nskb);
+		dbg_delivered++;
 	}
 	spin_unlock(&hwsim_radio_lock);
+
+	if (dbg_log)
+		printk("%s:%d %s fc:0x%04x da:%pM freq:%u delivered to %d radios (%d not ready)\n",
+			__func__, __LINE__, dbg_fc ? "MGMT rx" : "EAPOL rx", dbg_fc, dbg_da, freq,
+			dbg_delivered, dbg_skipped);
 
 
 exit:
@@ -1534,11 +1568,29 @@ int send_eth_frame(void *frame, uint32_t frame_size, struct mac80211_rdkfmac_dat
 
 	dev = dev_get_by_name(&init_net, rdkfmac_data->bridge_name);
 	if (dev == NULL ) {
-		printk("no such device eth0\n");
+		printk("%s:%d no such bridge device '%s' for %pM, frame dropped (mac update missing?)\n",
+			__func__, __LINE__, rdkfmac_data->bridge_name, rdkfmac_data->addresses[0].addr);
 		return 1;
 	}
 
 	hdr = (void *)frame;
+	if (!ieee80211_is_probe_req(hdr->frame_control)) {
+		struct ieee80211_mgmt *dbg_mgmt = (struct ieee80211_mgmt *)frame;
+
+		if (ieee80211_is_auth(hdr->frame_control) && frame_size >= 30) {
+			printk("%s:%d AUTH tx sa:%pM da:%pM alg:%u seq:%u status:%u len:%u bridge:%s "
+				"auth_req_override:%s\n", __func__, __LINE__, dbg_mgmt->sa, dbg_mgmt->da,
+				le16_to_cpu(dbg_mgmt->u.auth.auth_alg),
+				le16_to_cpu(dbg_mgmt->u.auth.auth_transaction),
+				le16_to_cpu(dbg_mgmt->u.auth.status_code), frame_size,
+				rdkfmac_data->bridge_name, rdkfmac_data->auth_req ? "yes" : "no");
+		} else {
+			printk("%s:%d MGMT tx fc:0x%04x sa:%pM da:%pM len:%u bridge:%s "
+				"assoc_req_override:%s\n", __func__, __LINE__,
+				le16_to_cpu(hdr->frame_control), dbg_mgmt->sa, dbg_mgmt->da, frame_size,
+				rdkfmac_data->bridge_name, rdkfmac_data->assoc_req ? "yes" : "no");
+		}
+	}
 	if (ieee80211_is_auth(hdr->frame_control) && rdkfmac_data->auth_req) {
 		uint32_t new_frame_size; 
 
